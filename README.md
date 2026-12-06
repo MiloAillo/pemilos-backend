@@ -2,9 +2,23 @@
 
 E-voting system backend for SMKN 8 Semarang school elections.
 
+> **Post-event reading order:** The election cycle has ended. Read the [Evaluation & Post-Mortem](#evaluation--post-mortem) first — it covers what worked, what broke, and what must change before the next Pemilos.
+
 ---
 
 ## Table of Contents
+
+- [Evaluation & Post-Mortem](#evaluation--post-mortem)
+  - [Executive Summary](#executive-summary)
+  - [What Was Evaluated](#what-was-evaluated)
+  - [The Main Problem Was Not the App](#the-main-problem-was-not-the-app)
+  - [The App Could Not Be Defended](#the-app-could-not-be-defended)
+  - [Reference Design: Rotating Voting-Room Code](#reference-design-rotating-voting-room-code)
+  - [Recommendations](#recommendations)
+  - [Incident Response Playbook](#incident-response-playbook)
+  - [What Went Well](#what-went-well)
+  - [Assessment at a Glance](#assessment-at-a-glance)
+  - [Exit Criteria for the Next Cycle](#exit-criteria-for-the-next-cycle)
 
 1. [Overview](#overview)
 2. [Architecture](#architecture)
@@ -59,6 +73,242 @@ E-voting system backend for SMKN 8 Semarang school elections.
     - [General Commands](#general-commands)
     - [Flag Examples](#flag-examples)
 15. [Changelog](#changelog)
+
+---
+
+## Evaluation & Post-Mortem
+
+> **Status:** Retrospective written after the election closed. This section is opinionated by design: it records what worked, what failed, and what must change before the next Pemilos. It is not an API reference.
+
+### Executive Summary
+
+- **The voting engine worked; the election operation did not.** The core path — JWT auth, one-vote-per-user enforcement, Redlock, and the compound unique index — did its job. The dominant risk was the operating model around the app.
+- **The main failure was coordination between OSIS and the Dev Team.** Decision rights, incident command, requirements handover, change freezes, and access ownership were not explicit. That made the system hard to run and impossible to defend with confidence when something went wrong.
+- **The app lacks containment and evidence tools.** There is no account suspension, no session revocation, no IP allow/deny policy, no per-endpoint rate limit on voting, and no operator-facing audit view. When an incident happens, the Dev Team can see metrics but cannot quickly stop a specific actor or prove exactly what happened.
+- **A rotating voting-room code is the right next security layer.** A comparable school combines username + token with a code that changes every minute and is displayed only in the voting room. That does not make the system unhackable, but it changes the economics of automated voting after a token leak: a script alone is no longer enough.
+- **Priorities before the next cycle:** agree on an operating model, ship emergency controls, add the rotating room code, and rebuild the audit trail so it can support an election dispute without exposing ballot choices.
+
+### What Was Evaluated
+
+This review looked at:
+
+- authentication and authorization (`backend/src/services/auth.service.ts`, `backend/src/utils/jwt.util.ts`, `backend/src/middlewares/`)
+- the vote submission path (`backend/src/controllers/voter.controller.ts`, `backend/src/services/voter.service.ts`, `backend/src/models/vote.model.ts`)
+- admin operations (users, candidates, vote reset, global voting toggle)
+- rate limiting, audit logging, and monitoring
+- the deployment and operational model described in this README
+
+It is a qualitative engineering and operations review, not a formal penetration test. No production incident data is stored in this repository, so the findings are based on the code and on how the event was actually run.
+
+### The Main Problem Was Not the App
+
+The app was treated as the deliverable. In practice, an election is a **socio-technical system**: software, room procedure, people, and decisions. The software was delivered; the operating model around it was not.
+
+The recurring pattern looked like this:
+
+| Coordination area | What was missing | Consequence |
+|---|---|---|
+| **Decision ownership** | No agreed answer to “who can approve a change during voting?” | Fixes were requested ad hoc; the Dev Team had to guess whether a request was official. |
+| **Requirements handover** | Operational needs (banning, IP control, room verification) surfaced late or only after an incident. | The app could not meet expectations it was never given. |
+| **Single point of contact** | Multiple people could ask for changes, but no one owned the priority list. | Conflicting instructions and last-minute scope changes. |
+| **Incident command** | No named incident commander or escalation path for OSIS ↔ Dev Team. | During a problem, everyone asked the Dev Team at once; no one could authorize a decisive action. |
+| **Change management** | No change freeze, staging check, or sign-off before election day. | The most dangerous time to modify a voting system became the most likely time to modify it. |
+| **Operator readiness** | OSIS was not trained on the admin flows, failure modes, or fallback procedure. | Routine operations depended on a developer being available. |
+| **Access ownership** | Admin accounts, tokens, and infrastructure credentials were not formally handed over or rotated. | Actions were harder to attribute; a leaked credential had a long blast radius. |
+| **Evidence ownership** | No agreement on what logs to preserve, for how long, or who could access them. | The Dev Team could not defend the system convincingly after a dispute. |
+
+This is the root cause of the next finding. Adding more endpoints would not have fixed it. The Dev Team was being asked to operate an election without an agreed mandate, an escalation path, or the controls to act during an incident.
+
+Division of responsibility should be explicit: **OSIS** owns election policy, voter eligibility, room procedure, and disciplinary decisions; the **Dev Team** owns the technical controls, uptime, audit integrity, and incident tooling; **both** own incident command, change approval, rehearsal, and the post-event review.
+
+A practical minimum for the next cycle:
+
+- **One decision log** — a single channel or document where every election-related request and approval is recorded. Verbal requests do not count.
+- **One requirements intake** — a short template covering the need, deadline, impact, rollback plan, and who approved it.
+- **One incident bridge** — a named channel and commander per voting shift, with the authority to pause a room or the election.
+- **One change freeze** — no production changes after a published cutoff unless the incident commander and OSIS liaison both approve.
+- **One handover checklist** — admin accounts, credentials, runbook, fallback procedure, contact list, and evidence-retention rules, signed by both sides.
+
+### The App Could Not Be Defended
+
+“Defending the app” has two halves:
+
+1. **Containment** — can the team stop a specific account, network, or session within minutes?
+2. **Proof** — can the team reconstruct what happened and show that the result is trustworthy?
+
+The backend is reasonably good at preventing accidental double voting. It is weak at both containment and proof.
+
+| Capability | Current state | Why it matters |
+|---|---|---|
+| **Account suspension / ban** | None. `User` has no `status`/ban field; only `role` and `isVoted` influence access. Admins can delete a user, but deletion is destructive and not a suspension workflow. | A suspicious account cannot be frozen while evidence is preserved. Deleting it destroys context and does not solve the underlying incident. |
+| **Session / token revocation** | None. JWTs are stateless; there is no `jti` denylist, token version, or force-logout. `authMiddleware` and `adminMiddleware` trust the JWT payload without re-checking the user in MongoDB. | A stolen admin token stays valid for up to 24 hours, even if the admin is deleted or demoted. A stolen voter token stays valid for its 5-minute window. |
+| **IP and network control** | One global Redis sliding-window limiter: 100 requests/minute per IP, fail-open on Redis errors. No allowlist, denylist, per-user limit, or stricter vote-endpoint limit. | A distributed script can rotate IPs. Conversely, a whole school NAT can be throttled by one bad actor. There is no way to say “only the voting-room network may submit ballots.” |
+| **Vote-specific rate limiting** | `POST /api/v1/vote` uses only the global limiter. `rateLimitMiddleware` is imported in the route file but not applied. | Credential stuffing and repeated vote attempts are limited only by the broad global quota. |
+| **Physical-presence check** | None. Username + token is sufficient from anywhere. | A leaked or shared token can be used from outside the school, at any time, by a script. |
+| **Operator audit trail** | Audit events are written to rotating files (7-day retention). Most calls omit the IP address even though the interface allows it; there is no user-agent or session field at all. There is no admin-facing search or export. | The team can see that something happened, but not quickly answer “from where, with which session, and what did this actor touch?” |
+| **Ballot secrecy in logs** | `voterSaveVote` writes `"${user.name} voted ${osis.name} - ${mpk.name}"` to the persistent file log. | A voter-to-choice record now exists outside the ballot store. That is a privacy problem and a coercion risk; it also makes the log itself sensitive evidence. |
+| **Credential storage** | Voter tokens/passwords are stored in plain text, as documented in [Critical Security Notes](#critical-security-notes). | Any database read exposes every credential. If tokens leak, there is no hashing layer to slow down or contain the damage. |
+| **Emergency scope** | The only emergency control is the global `isVotingAllowed` toggle. | The team can stop the entire election, but cannot pause one contest, one room, one class, or one suspicious cohort. A single global switch is too blunt and too disruptive. |
+| **Admin action controls** | Vote reset is a single admin action with no reason field, no second approver, and no post-close lock. | A compromised or malicious admin can alter turnout with little friction. Audit logging helps after the fact but does not prevent the action. |
+
+Two smaller integrity details are worth fixing while the vote path is open:
+
+- **Vote insert and `isVoted` update are not in one MongoDB transaction.** Redlock and the compound unique index prevent most double-vote scenarios, but a partial failure can leave votes recorded while the user still appears eligible. The next cycle should wrap both writes in a transaction.
+- **Vote reset is also non-atomic** (`isVoted` reset and `Vote.deleteMany` are separate operations). A failure between them creates an inconsistent state that is hard to explain during a dispute.
+
+#### What held up well
+
+To be fair to the implementation, several controls are solid and should be kept:
+
+- JWT signatures with an explicit `HS256` whitelist, issuer validation, and a 32-character minimum key check.
+- Short-lived voter tokens (5 minutes), which limits the exposure window.
+- Redlock plus the compound unique index on `(user, label)`, backed by application-level duplicate checks.
+- Helmet, CORS allowlisting, Redis ACL support, CSV injection checks, upload type/extension/size validation, and audit log rotation.
+- A real monitoring stack (Prometheus, Grafana, Loki) and a three-layer Docker Compose deployment model.
+
+The problem is not that the engineering is poor. The problem is that the engineering stopped at “the vote endpoint is correct” and did not continue to “the election can be operated and defended under pressure.”
+
+### Reference Design: Rotating Voting-Room Code
+
+A comparable school uses a stronger model:
+
+1. The voter authenticates with **username + personal token**.
+2. Before the ballot is accepted, the voter must enter a **code that changes every minute**.
+3. That code is displayed **only inside the physical voting room**, by the admin/supervisor.
+4. The server accepts the code only for the current (or immediately previous) time window.
+
+The important idea is not “add another password.” It is **binding the digital ballot to physical presence and to a short time window**.
+
+#### How it changes the attack economics
+
+| Attack scenario | With username + token only | With a rotating room code |
+|---|---|---|
+| A list of voter tokens leaks | A script can vote from anywhere, as fast as the rate limit allows. | The attacker still needs a live code from the room. The tokens alone are not enough. |
+| A token is shared with a friend | The friend votes from home. | The friend still needs the current code, which is only visible in the room. |
+| Automated voting script | Limited mainly by IP rate limiting. | The script must obtain and submit a rotating code for each voting window. Automation becomes much harder and much more visible. |
+| Code is photographed and sent outside | Not applicable. | Possible. A single shared code can be relayed to many people within its 60-second lifetime. |
+| Insider collusion | Possible with token sharing. | Still possible, but now requires real-time coordination and leaves a narrower, more auditable window. |
+
+This is a **cost-raiser, not a silver bullet**. It does not stop a determined group from relaying the current code. It does make casual token leaking, bulk scripts, and “vote from home” attacks much less useful. That is exactly the gap this election exposed.
+
+#### What it does not solve
+
+Be explicit about the limits before promising it to OSIS:
+
+- **Code relay / collusion.** A student inside the room can send the code to people outside. Short TTL, room-network restrictions, supervision, and per-user attempt limits reduce this but do not eliminate it.
+- **Compromised admin or display.** Whoever controls the display can read the code. Admin account security becomes even more important.
+- **Real-time phishing.** An attacker who tricks a voter into submitting both credentials and the current code in real time can still succeed.
+- **Availability.** A dead projector, clock skew, or network partition can block legitimate voters. A fallback procedure is mandatory.
+- **Accessibility and friction.** Entering a code adds a step and can slow down queues. It must be tested with real users, not assumed.
+
+#### Implementation sketch for this repository
+
+| Piece | Proposal |
+|---|---|
+| **Code generation** | Store a per-room code in Redis, e.g. `voting:room:{electionId}:{roomId}:code`, rotating every 60 seconds with a 90-second TTL for display continuity. Validate against the current code (optionally allow one grace step for clock skew). Use `crypto.randomInt` for a 6–8 character alphanumeric code, or RFC 6238 TOTP if offline verification is needed. |
+| **Code display** | Add an admin-only endpoint such as `GET /api/v1/admin/rooms/:roomId/code` returning `{ code, expiresAt, secondsRemaining }`. The room console shows the code in large type with a countdown. Never expose the code through a public endpoint or Pusher. |
+| **Vote submission** | Add `roomCode` to `POST /api/v1/vote`. Validate it inside the existing `voterSaveVote` critical section, before the vote insert. |
+| **Binding** | Bind the code to `electionId + roomId`, not globally. Use a separate secret per room so a leak in one room does not compromise every room. |
+| **Attempt limits** | Keep a Redis counter per `(user, room)` — for example, 5 failed code attempts in 5 minutes triggers a cooldown and an alert. Do not let code guessing become the new brute-force path. |
+| **Audit** | Log code issuance, rotation, and validation outcome with room, timestamp, IP, and user/session ID. Never log the code itself and never log the candidate choice. |
+| **Fallback** | Pre-agree a procedure: sealed printed codes per time slot, or a two-person supervisor override with full audit. The fallback must be written down before election day, not invented during an outage. |
+
+A minimal flow:
+
+```text
+Admin room console ── GET /admin/rooms/A/code ──► API
+API ── generate/rotate every 60s ──► Redis
+Projector / room screen ◄── current code + countdown ── Admin console
+
+Voter ── POST /vote { osis, mpk, roomCode } ──► API
+API ── validate JWT + room code + room + time window + duplicate ──► Vote
+```
+
+Decisions that must be made **with OSIS**, not by the Dev Team alone:
+
+- Is the code shared by everyone in the room, or unique per voter? Shared is simpler; per-voter is stronger but slower to operate.
+- One voting room or several? If several, each room needs its own code and its own network policy.
+- What is the exact fallback when the display or network fails?
+- Who is allowed to see or rotate the code?
+- What happens after repeated wrong codes — cooldown, supervisor assistance, or temporary suspension?
+
+### Recommendations
+
+Ordered by what most improves the next election’s ability to survive an incident.
+
+| Priority | Recommendation | Why it matters | Owner |
+|---|---|---|---|
+| **P0** | **Write and sign an operating agreement / RACI** covering decision rights, a single OSIS liaison, a named incident commander, escalation contacts, change freeze, and sign-off. | This is the root fix. Without it, every technical control is still operated by improvisation. | OSIS + Dev Team |
+| **P0** | **Add account suspension and session revocation.** Add a `status` field (`active` or `suspended`) to `User`, a suspend/unsuspend admin endpoint, and a `tokenVersion` or Redis denylist checked by auth middleware. | The team must be able to stop one account immediately without deleting evidence, and invalidate a stolen admin token before it expires. | Dev Team |
+| **P0** | **Add network controls:** voting-room IP/CIDR allowlist, abusive-IP denylist, per-user limits, and stricter limits on `/auth/login` and `/vote`. Make the vote-specific limiter fail closed or use a local fallback. | IP-only global limiting is too coarse and fail-open. This is the “limit IP” capability the event lacked. | Dev Team |
+| **P0** | **Implement the rotating room code** with an admin display endpoint, attempt limits, and a written fallback. | Highest-leverage defense against leaked-token automation and remote voting. | Dev Team + OSIS |
+| **P0** | **Rebuild the audit trail:** include actor, IP, user agent, session/JTI, action, resource, result, and timestamp; remove ballot choices from logs; add an admin-readable search/export view and a retention policy covering the dispute window. | The current logs are developer logs, not election evidence. The team cannot defend what it cannot reconstruct. | Dev Team + OSIS |
+| **P0** | **Hash credentials** with Argon2id or bcrypt and rotate all tokens/passwords after the event. | Plain-text storage turns any database leak into an immediate, complete credential leak. Temporary election credentials are still credentials. | Dev Team |
+| **P0** | **Run a full dress rehearsal** on the real network and devices, including load, failure, and fallback drills; train OSIS operators; publish a one-page runbook. | Most election-day surprises are operational, not algorithmic. Rehearsal is cheaper than an incident. | OSIS + Dev Team |
+| **P1** | Require a reason and a second admin approval for vote resets; disable resets after voting closes. | Reduces the damage a compromised or malicious admin can do. | Dev Team + OSIS |
+| **P1** | Add anomaly alerts: login-failure spikes, vote velocity spikes, high code-failure rates, and IP concentration. | Detection is part of defense. Metrics exist; election-specific alerts do not. | Dev Team |
+| **P1** | Allow one active session per voter and consider optional device binding. | Makes token sharing less convenient and easier to spot. | Dev Team |
+| **P1** | Separate ballot secrecy from identity at the application level; at minimum, stop writing voter + choice to application logs. | A defensible election must protect the voter, not only the count. | Dev Team + OSIS |
+| **P2** | Evaluate per-voter rotating codes or challenge-response for high-stakes elections. | Stronger than a shared room code, but operationally heavier. | OSIS + Dev Team |
+| **P2** | Commission an external security review and publish a post-election audit summary signed by OSIS and the Dev Team. | Independent review and a public accounting close the loop. | OSIS |
+
+### Incident Response Playbook
+
+The Dev Team needs a pre-agreed sequence, not improvisation. The table below shows what the team should be able to do; the “current” column is the uncomfortable part.
+
+| Scenario | Current response | Required response |
+|---|---|---|
+| **Leaked token list / mass credential stuffing** | Watch metrics, tighten the global limiter, or toggle voting off. | Enable room-only mode, block non-room CIDRs, suspend affected accounts, revoke sessions, preserve logs, notify OSIS, and publish a short status update. |
+| **One account used from many locations** | Investigate logs after the fact; possibly delete the user. | Suspend the account, revoke its sessions, preserve evidence, and let a pre-agreed reviewer decide on a re-vote. |
+| **Admin token compromised** | Rotate `JWT_KEY` and restart everything (logs out all users), or wait for the 24-hour expiry. | Revoke only admin sessions via `tokenVersion`/denylist, audit all admin actions, rotate the secret, and hand control to OSIS. |
+| **Scripted voting from distributed IPs** | Rely on the per-IP global limiter. | Enforce the room allowlist and rotating code, tighten per-user limits, block abusive CIDRs, and alert on anomalous velocity. |
+| **Projector / code display / network failure** | No dedicated procedure. | Switch to sealed fallback codes, pause the affected room, announce the delay, and log every override. |
+| **Suspected result manipulation** | Freeze writes with the global toggle and inspect files. | Enter a formal freeze, snapshot the database and logs, require two-person review, and produce an audit summary that can be shown to OSIS and the school. |
+
+The pattern is consistent: **the app can count, but it cannot yet contain or explain.** That is the gap the next cycle must close.
+
+### What Went Well
+
+- **Core vote integrity:** JWT-backed identity, Redlock, application-level duplicate checks, and the compound unique index held the “one voter, one ballot per contest” rule.
+- **Deployment and monitoring:** containerization, Prometheus/Grafana/Loki, health checks, Redis ACL, and log rotation gave the project a real operational backbone.
+- **Real-time experience:** Pusher-based updates made results feel live without exposing vote data in the socket payload.
+- **Documentation depth:** the codebase is unusually well commented; the next step is operator documentation, not more developer comments.
+- **The team shipped a working election system under time pressure.** The critique here is about the next level of maturity, not about whether the project was worthwhile.
+
+### Assessment at a Glance
+
+Internal, qualitative assessment — not a formal audit.
+
+| Dimension | Rating | Note |
+|---|---|---|
+| Core ballot integrity | **Strong** | The duplicate-vote defenses are well designed for a single-event system. |
+| Credential security | **Weak** | Plain-text storage, no revocation, and long-lived admin tokens. |
+| Abuse containment | **Weak** | No ban, no IP policy, no session kill switch, no vote-specific limit. |
+| Operational visibility | **Mixed** | Good technical metrics; no election-operations console or evidence workflow. |
+| Incident defensibility | **Weak** | Logs lack context and contain ballot choices; no exportable audit trail. |
+| Operator readiness | **Weak** | No signed operating model, runbook, training, or rehearsal. |
+| Developer documentation | **Strong** | Extensive comments and API documentation. |
+| Operator documentation | **Weak** | README explains how to build the system, not how to run an election with it. |
+
+### Exit Criteria for the Next Cycle
+
+Do not consider the next Pemilos “ready” until all of these are true:
+
+- [ ] A signed OSIS ↔ Dev Team operating agreement exists, with a named incident commander and escalation contacts.
+- [ ] Suspend/unsuspend, session revocation, and IP allow/deny controls are implemented and tested.
+- [ ] The rotating room code is implemented, piloted, and covered by a written fallback procedure.
+- [ ] The audit trail captures IP, user agent, session, action, and result — without ballot choices — and can be exported for a dispute.
+- [ ] Credentials are hashed and all event credentials are rotated after the election.
+- [ ] Per-endpoint rate limits and anomaly alerts are active for login and voting.
+- [ ] A full dress rehearsal has been run on the real network and devices.
+- [ ] OSIS operators have been trained and can run the election without a developer at the keyboard.
+- [ ] A post-event review is scheduled, with findings assigned to owners and dates.
+
+### Bottom Line
+
+The backend is a credible **voting engine**. It is not yet a fully **defensible election platform**.
+
+The biggest lesson is not “add more features.” It is that an election needs an explicit contract between the people who own the process and the people who own the software: who decides, who operates, who responds, and what evidence is preserved. The rotating voting-room code is the strongest technical addition to make next, because it directly attacks the “leaked token becomes automated votes” scenario. But it will only work if OSIS and the Dev Team agree on the room procedure, the fallback, and the rules for using it before the first voter walks in.
 
 ---
 
@@ -979,6 +1229,8 @@ rate(redis_operations_total{operation="get"}[5m])
 ---
 
 ## 12. Security Considerations
+
+> For the post-event assessment of operational gaps and prioritized fixes, see [Evaluation & Post-Mortem](#evaluation--post-mortem).
 
 ### 12.1 Security Features Implemented
 
